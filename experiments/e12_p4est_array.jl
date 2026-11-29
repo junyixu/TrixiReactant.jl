@@ -32,13 +32,16 @@
 #   blastamr<T> p4est_3d_dgsem/elixir_euler_weak_blast_wave_amr.jl (shock capturing + AMR every step, task
 #             `amr`), to t = T, default 0.025 as Trixi's test
 #   eulernc   p4est_3d_dgsem/elixir_euler_source_terms_nonconforming_unstructured_curved.jl
-# 2D (E16, the GPU tests of test/test_cuda_2d.jl; gather path only, no `faces`/`trees`):
+# 2D (E16, the GPU tests of test/test_cuda_2d.jl; gather path, `faces` since E20, `trees` since E29):
 #   adv2d<T>    p4est_2d_dgsem/elixir_advection_basic.jl with T×T trees (default 8, periodic)
 #   euler2d<T>  p4est_2d_dgsem/elixir_euler_source_terms.jl with T×T trees (default 16, periodic)
 #   mhd2d       p4est_2d_dgsem/elixir_mhd_alfven_wave_combined_fluxes_nonperiodic.jl
 # 2D curved unstructured meshes (the "flag" mesh from an Abaqus file, curved by a transfinite mapping,
 # Dirichlet boundaries; gather path):
 #   advflag     p4est_2d_dgsem/elixir_advection_unstructured_flag.jl
+#   advflag_L   (E29) the same, initial refinement level L instead of 2 (24 trees, 24·4^L elements)
+#   advbflag_L  (E29) the same geometry and boundary values on a 4×6 brick of trees refined L times:
+#               the same element count with structured connectivity (`faces` applies)
 #   eulerflag[_L] p4est_2d_dgsem/elixir_euler_source_terms_nonconforming_unstructured_flag.jl without its
 #               corner refinement (conforming), initial refinement level L (default 1, as the elixir)
 # 2D nonconforming meshes, shock capturing and AMR (gather path; references from Trixi's default CPU path):
@@ -101,6 +104,8 @@ const ABLATE = env("E12_ABLATE", "")
 #           `FluxLaxFriedrichs(max_abs_speed_naive)`, the convergence test of the `cart` cases)
 #   fusedrk (E26, with `faces`) every RK stage as one Pallas kernel: rhs! and the stage update
 #           (file E26_FUSEDRK_MLIR, `e26_pallas_fused.py lower ... stage`)
+#           2D (E28): the same two options with kernels from e28_pallas_fused2d.py (Euler 2D, periodic,
+#           the `euler2d` cases)
 #   faces   brick-shaped meshes (all face orientations the identity, 2D or 3D, periodic directions
 #           allowed): elements in a global (Nx, Ny(, Nz)) order found from the face connectivity, state
 #           (n, n(, n), Nx, Ny(, Nz)), face fluxes straight from slices, boundary faces and the periodic
@@ -165,6 +170,13 @@ volume_integral(vol) = vol == "weak" ? VolumeIntegralWeakForm() :
 # the 2D flag elixirs' mesh file, downloaded outside the (read-only) examples directory
 flag_mesh() = Trixi.download("https://gist.githubusercontent.com/efaulhaber/63ff2ea224409e55ee8423b3a33e316a/raw/7db58af7446d1479753ae718930741c47a3b79b7/square_unstructured_2.inp",
                              joinpath(tempdir(), "square_unstructured_2.inp"))
+# the flag elixirs' geometry (their `faces` and transfinite mapping), for a brick of trees (E29)
+function flag_mapping()
+    faces = (s -> SVector(-1.0, s - 1.0), s -> SVector(1.0, s + 1.0),
+             s -> SVector(s, -1.0 + sin(0.5 * pi * s)), s -> SVector(s, 1.0 + sin(0.5 * pi * s)))
+    Trixi.validate_faces(faces)
+    return Trixi.transfinite_mapping(faces)
+end
 # p4est refinement callback that refines nothing: a nonconforming elixir's mesh without its refinement
 noref_p4est(p4est, which_tree, quadrant) = Cint(0)
 function case_elixir(case, vol)
@@ -219,6 +231,19 @@ function case_elixir(case, vol)
     elseif case == "advflag"
         vol == "weak" || error("the advection case has a weak form volume integral only")
         return ex2("elixir_advection_unstructured_flag.jl"), (; mesh_file = flag_mesh())
+    elseif startswith(case, "advflag_")   # E29: the unstructured flag mesh (24 trees) refined L times
+        vol == "weak" || error("the advection case has a weak form volume integral only")
+        return ex2("elixir_advection_unstructured_flag.jl"),
+               (; mesh_file = flag_mesh(), initial_refinement_level = parse(Int, case[9:end]))
+    elseif startswith(case, "advbflag")   # E29: the same geometry as a 4×6 brick of trees, refined L times
+        vol == "weak" || error("the advection case has a weak form volume integral only")
+        level = occursin('_', case) ? parse(Int, split(case, '_')[2]) : 2
+        bc = BoundaryConditionDirichlet(initial_condition_convergence_test)
+        return ex2("elixir_advection_unstructured_flag.jl"),
+               (; mesh_file = flag_mesh(),
+                mesh = P4estMesh((4, 6); polydeg = 3, mapping = flag_mapping(), periodicity = false,
+                                 initial_refinement_level = level),
+                boundary_conditions = (; x_neg = bc, x_pos = bc, y_neg = bc, y_pos = bc))
     elseif case == "eulerflagnc"
         return ex2("elixir_euler_source_terms_nonconforming_unstructured_flag.jl"),
                (; mesh_file = flag_mesh(),
@@ -1342,31 +1367,86 @@ function padel(x, dim, lo, hi)
                             high = [k == dim ? hi : 0 for k in 1:ndims(xm)])
 end
 
+# E26 (3D, e26_pallas_fused.py: Dirichlet boundaries) and E28 (2D, e28_pallas_fused2d.py: periodic):
+# the metric terms in the kernels' order, Ja[ND (d - 1) + j] = component j of Ja^d
+fused_metric(p) = (ND = length(p.Ja); Tuple(p.Ja[d][j] for d in 1:ND for j in 1:ND))
+# E29 (e29_pallas_adv2d.py): 2D linear advection (one variable), weak form, Dirichlet boundaries;
+# its kernel takes derivative_hat where the Euler kernels take derivative_split
+function fused_case(p, NV)
+    per = valof(p.periodic)
+    if length(p.Ja) == 2 && NV == 1
+        any(per) && error("the 2D advection kernel (E29) has Dirichlet boundaries only")
+    elseif length(p.Ja) == 2
+        all(per) || error("the 2D fused kernel (E28) is periodic only")
+    else
+        any(per) && error("the 3D fused kernel (E26) has Dirichlet boundaries only")
+    end
+    return NV == 1 ? p.dhat : p.dsplit
+end
+
+# E29: the advection kernel works on (n, n, T, mx, my), T trees of mx × my elements, and takes the
+# values outside the four faces of every tree: from the neighbour trees (E12_OPTS=trees: one XLA
+# gather of whole tree faces) or the Dirichlet values (domain boundary; the whole brick of
+# E12_OPTS=faces is one tree). Returns the kernel's inputs after the state: Ja (4), J^-1, tree faces (4)
+function adv_kernel_inputs(U, p, t, cfg)
+    q = U[1]
+    n = size(q, 1)
+    if haskey(p, :tsrc)                                   # tree blocks, already (n, n, T, m, m)
+        T, m = size(q, 3), size(q, 4)
+        nb = tree_neighbours2d(U, p, t, cfg)[2]          # [d][c] (n m, T), node l + n (B - 1)
+        hx(F) = reshape(permutedims(reshape(F, n, m, T), (3, 1, 2)), T, n, 1, m)
+        hy(F) = reshape(permutedims(reshape(F, n, m, T), (3, 1, 2)), T, n, m, 1)
+        return (fused_metric(p)..., p.invJ, hx(nb[1][1]), hx(nb[2][1]), hy(nb[3][1]), hy(nb[4][1]))
+    end
+    Nx, Ny = size(q, 3), size(q, 4)                       # brick: one tree
+    ub(sl) = pointwise(BoundaryValue(cfg.boundary_fns[1], equations(cfg)), 1,
+                       map(X -> X[sl...], p.X)..., zero(p.X[1][sl...]) .+ t)[1]
+    five(A) = reshape(A, n, n, 1, Nx, Ny)
+    return (map(five, fused_metric(p))..., five(p.invJ),
+            reshape(ub((1:1, :, 1:1, :)), 1, n, 1, Ny), reshape(ub((n:n, :, Nx:Nx, :)), 1, n, 1, Ny),
+            reshape(ub((:, 1:1, :, 1:1)), 1, n, Nx, 1), reshape(ub((:, n:n, :, Ny:Ny)), 1, n, Nx, 1))
+end
+as5(q) = ndims(q) == 5 ? q : reshape(q, size(q, 1), size(q, 2), 1, size(q, 3), size(q, 4))
+# hlo_call takes traced arrays only, not the lazy wrappers that reshape / views of them can be
+mat(x) = Reactant.TracedUtils.materialize_traced_array(x)
+
 # E26: the whole rhs! of the brick path in one Pallas kernel, on the state as it is (no relayout)
 const FUSED_TEXT = Ref{String}()
-function rhs_fused(U, p, t)
+function rhs_fused(U, p, t, cfg)
     isassigned(FUSED_TEXT) || (FUSED_TEXT[] = read(ENV["E26_FUSED_MLIR"], String))
     t1 = zero(p.dsplit[1:1, 1]) .+ t
-    out = Reactant.Ops.hlo_call(FUSED_TEXT[], p.dsplit, t1, U..., (p.Ja[d][j] for d in 1:3 for j in 1:3)...,
-                                p.invJ, p.X...)
+    if length(U) == 1 && length(p.Ja) == 2                # E29: 2D advection, bricks or tree blocks
+        haskey(p, :tsrc) || fused_case(p, 1)
+        out = Reactant.Ops.hlo_call(FUSED_TEXT[], map(mat, (p.dhat, t1, as5(U[1]), adv_kernel_inputs(U, p, t, cfg)...))...)
+        return (reshape(out[1], size(U[1])),)
+    end
+    D = fused_case(p, length(U))
+    out = Reactant.Ops.hlo_call(FUSED_TEXT[], D, t1, U..., fused_metric(p)..., p.invJ, p.X...)
     return ntuple(c -> out[c], length(U))
 end
 
 # E26: one RK stage (rhs! and K' = a K + dt du, U' = U + b K') in one Pallas kernel
 const FUSEDRK_TEXT = Ref{String}()
-function stage_fused!(U, K, p, t, dt, a, b)
+function stage_fused!(U, K, p, t, dt, a, b, cfg)
     isassigned(FUSEDRK_TEXT) || (FUSEDRK_TEXT[] = read(ENV["E26_FUSEDRK_MLIR"], String))
     z = zero(p.dsplit[1:1, 1])
     sc = vcat(z .+ t, z .+ dt, z .+ a, z .+ b)
-    out = Reactant.Ops.hlo_call(FUSEDRK_TEXT[], p.dsplit, sc, U..., K..., (p.Ja[d][j] for d in 1:3 for j in 1:3)...,
-                                p.invJ, p.X...)
-    foreach(c -> (U[c] .= out[c]; K[c] .= out[5 + c]), eachindex(U))
+    if length(U) == 1 && length(p.Ja) == 2                # E29
+        haskey(p, :tsrc) || fused_case(p, 1)
+        out = Reactant.Ops.hlo_call(FUSEDRK_TEXT[], map(mat, (p.dhat, sc, as5(U[1]), as5(K[1]), adv_kernel_inputs(U, p, t, cfg)...))...)
+        U[1] .= reshape(out[1], size(U[1]))
+        K[1] .= reshape(out[2], size(K[1]))
+        return nothing
+    end
+    D = fused_case(p, length(U))
+    out = Reactant.Ops.hlo_call(FUSEDRK_TEXT[], D, sc, U..., K..., fused_metric(p)..., p.invJ, p.X...)
+    foreach(c -> (U[c] .= out[c]; K[c] .= out[length(U) + c]), eachindex(U))
     return nothing
 end
 
 function rhs_structured!(dU, U, p, t, cfg::Config{EQ, OR, vol, SF, VF, ST, BF}) where {EQ, OR, vol, SF, VF, ST, BF}
     if has("fused")
-        du = rhs_fused(U, p, t)
+        du = rhs_fused(U, p, t, cfg)
         dU === nothing && return du
         foreach((d, x) -> d .= x, dU, du)
         return nothing
@@ -1377,7 +1457,9 @@ function rhs_structured!(dU, U, p, t, cfg::Config{EQ, OR, vol, SF, VF, ST, BF}) 
     ND = length(p.Ja)
     n, Ns = sz[1], sz[(ND + 1):end]
     szf = (ntuple(_ -> n, ND)..., prod(Ns))
-    flat(q) = reshape(q, szf)
+    # E29: with `dim` the weak-form volume integral is elementwise slice terms and works on the state's
+    # own shape; flattening the element axes would make XLA copy every array into a new layout
+    flat(q) = has("dim") && vol === :weak ? q : reshape(q, szf)
     p4 = merge(p, (; Ja = map(J -> map(flat, J), p.Ja)))
     U4 = map(flat, U)
     V4 = vol === :weak ? volume_weak(p4, cfg, U4) : volume_fdany(p4, cfg, U4)
@@ -1639,12 +1721,234 @@ function rhs_trees!(dU, U, p, t, cfg::Config{EQ, OR, vol, SF, VF, ST, BF}) where
     return nothing
 end
 
+# ---------------------------------------------------------------- 2D tree blocks (E29, E12_OPTS=trees)
+# A uniformly refined 2D mesh: every tree an (m, m) block of elements. State per variable
+# (n, n, T, m, m): the tree index before the element axes, so that the last axis (m, a multiple
+# of 128 from level 7 on) is the TPU's minor one. Faces inside a tree come from slices (as the
+# brick path); tree faces (n m nodes) by ONE gather of whole tree faces and a reversal where the
+# neighbour tree runs the other way. The trees may meet in any directions (unstructured meshes).
+const STEP2D = ((-1, 0), (1, 0), (0, -1), (0, 1))
+
+function tree_order2d(mm)
+    T = size(mm.mesh.tree_node_coordinates)[end]
+    m = isqrt(mm.E ÷ T)
+    m^2 * T == mm.E || error("E12_OPTS=trees needs a uniformly refined mesh")
+    tree(e) = (e - 1) ÷ m^2 + 1
+    coord = fill((0, 0), mm.E)
+    for t in 1:T
+        first_e = (t - 1) * m^2 + 1
+        seen = Set([first_e])
+        queue = [first_e]
+        while !isempty(queue)
+            e = popfirst!(queue)
+            for d in 1:4
+                s = mm.src[d + 4 * (e - 1)]
+                s > mm.S && continue
+                d2, e2 = mod1(s, 4), (s - 1) ÷ 4 + 1
+                tree(e2) == t || continue
+                @assert d2 == opposite(d) && mm.code[d + 4 * (e - 1)] == 1 "elements of one tree share its frame"
+                c = coord[e] .+ STEP2D[d]
+                if e2 in seen
+                    @assert coord[e2] == c
+                else
+                    coord[e2] = c
+                    push!(seen, e2)
+                    push!(queue, e2)
+                end
+            end
+        end
+        @assert length(seen) == m^2
+        es = first_e:(t * m^2)
+        lo = reduce((a, b) -> min.(a, b), coord[es])
+        foreach(e -> coord[e] = coord[e] .- lo .+ 1, es)
+    end
+    tperm = zeros(Int, T, m, m)
+    for e in 1:mm.E
+        tperm[tree(e), coord[e]...] = e
+    end
+    @assert all(>(0), tperm)
+    return tperm, coord, m, T
+end
+
+function setup_trees2d(semi, vol, RealT)
+    mm = mesh_arrays2d(semi)
+    length(mm.bgroups) <= 1 || error("E12_OPTS=trees supports one Dirichlet boundary function")
+    tperm, coord, m, T = tree_order2d(mm)
+    @unpack n, solver, cache = mm
+    basis = solver.basis
+    lex = vec(tperm)
+    blk(A) = RealT.(reshape(A[:, :, lex], n, n, T, m, m))
+    Ja = cache.elements.contravariant_vectors
+    function face_normals(d)
+        a = (d + 1) >> 1
+        fsz = ntuple(k -> k == a ? 1 : n, 2)
+        return ntuple(j -> RealT.(reshape(mm.nrm[j, :, [d + 4 * (e - 1) for e in lex]], fsz..., T, m, m)), 2)
+    end
+    # tree faces: slot d + 4(t - 1); node P = l + n (B - 1) along the face (B: element along it)
+    nm = n * m
+    tsrc, tcode, tbnd = collect(1:(4T)), ones(Int, 4T), falses(4T)
+    Ntf = ntuple(_ -> ntuple(_ -> zeros(RealT, nm, T), 2), 4)
+    Xtf = ntuple(_ -> ntuple(_ -> zeros(RealT, nm, T), 2), 4)
+    X = cache.elements.node_coordinates
+    for t in 1:T, d in 1:4
+        a = (d + 1) >> 1
+        b = 3 - a
+        layer = isodd(d) ? 1 : m
+        nbr, nb_bnd = nothing, 0
+        pmap = zeros(Int, nm)
+        for B in 1:m
+            e = tperm[t, (a == 1 ? (layer, B) : (B, layer))...]
+            sl = d + 4 * (e - 1)
+            for l in 1:n
+                P = l + n * (B - 1)
+                for j in 1:2
+                    Ntf[d][j][P, t] = mm.nrm[j, l, sl]
+                    Xtf[d][j][P, t] = X[j, face_node2d(d, l, n)..., e]
+                end
+            end
+            s = mm.src[sl]
+            if s > mm.S
+                nb_bnd += 1
+                continue
+            end
+            d2, e2 = mod1(s, 4), (s - 1) ÷ 4 + 1
+            t2 = (e2 - 1) ÷ m^2 + 1
+            @assert t2 != t "a tree face cannot meet its own tree"
+            nbr === nothing && (nbr = (d2, t2))
+            @assert nbr == (d2, t2) "a tree face meets exactly one tree face"
+            B2 = coord[e2][3 - ((d2 + 1) >> 1)]
+            for l in 1:n
+                l2 = mm.code[sl] == 1 ? l : n + 1 - l
+                pmap[l + n * (B - 1)] = l2 + n * (B2 - 1)
+            end
+        end
+        @assert nb_bnd in (0, m) "a tree face is all boundary or all interface"
+        if nb_bnd == m
+            tbnd[d + 4 * (t - 1)] = true
+        else
+            tsrc[d + 4 * (t - 1)] = nbr[1] + 4 * (nbr[2] - 1)
+            tcode[d + 4 * (t - 1)] = pmap == 1:nm ? 1 : pmap == nm:-1:1 ? 2 :
+                                     error("tree face ($t, $d): neither the same nor the reversed node order")
+        end
+    end
+    unit(d, i) = (v = zeros(RealT, ntuple(k -> k == d ? n : 1, 3)); v[ntuple(k -> k == d ? i : 1, 3)...] = 1; v)
+    ds(d) = reshape(RealT.(basis.derivative_split), ntuple(k -> k == d || k == d + 1 ? n : 1, 4))
+    orients = 2 in tcode[.!tbnd] ? (2,) : ()
+    p = (; Ja = ntuple(i -> ntuple(j -> blk(Ja[j, i, :, :, :]), 2), 2),
+         invJ = blk(cache.elements.inverse_jacobian),
+         X = ntuple(j -> blk(X[j, :, :, :]), 2),
+         Nminus = ntuple(a -> face_normals(2a - 1), 2), Nplus = ntuple(a -> face_normals(2a), 2),
+         Ntf, Xtf, tsrc = Int32.(tsrc),
+         tmasks = Tuple(reshape(tcode .== o, 1, 1, 4T) for o in orients),
+         tbnd = ntuple(d -> reshape(tbnd[d:4:end], 1, T), 4),
+         dhat = RealT.(basis.derivative_hat), ds = ntuple(ds, 2), dsplit = RealT.(basis.derivative_split),
+         e1 = ntuple(d -> unit(d, 1), 2), en = ntuple(d -> unit(d, n), 2),
+         factor = RealT(basis.inverse_weights[1]))
+    surface_flux = solver.surface_integral.surface_flux
+    volume_flux = vol == "weak" ? nothing : solver.volume_integral.volume_flux
+    bfns = isempty(mm.bgroups) ? () : (mm.bgroups[1].fn,)
+    cfg = make_config(real_equations(mm.equations, RealT), orients, vol, surface_flux, volume_flux,
+                      semi.source_terms, bfns)
+    live = .!tbnd
+    println("  trees: ", T, " trees of ", m, "^2 elements, ", count(tbnd), " boundary tree faces, tree faces reversed ",
+            count(tcode[live] .== 2), " of ", count(live))
+    return p, cfg, merge(mm, (; perm = tperm))
+end
+
+# the face of direction d of every tree (node layer of the element layer at the tree boundary),
+# as (n m, T); and back to the shape of a face slice of the state
+function tree_face2d(q, d)
+    n, T, m = size(q, 1), size(q, 3), size(q, 4)
+    a = (d + 1) >> 1
+    f = q[ntuple(k -> k == a ? (isodd(d) ? (1:1) : (n:n)) : k == 3 + a ? (isodd(d) ? (1:1) : (m:m)) : Colon(), 5)...]
+    return reshape(permutedims(reshape(f, n, T, m), (1, 3, 2)), n * m, T)
+end
+function from_tree_face2d(F, d, n, m)
+    T = size(F, 2)
+    a = (d + 1) >> 1
+    g = permutedims(reshape(F, n, m, T), (1, 3, 2))
+    return reshape(g, ntuple(k -> k == a ? 1 : n, 2)..., T, ntuple(k -> k == a ? 1 : m, 2)...)
+end
+
+# the own values on all tree faces and the values outside them, [d][c] (n m, T): one gather of whole
+# tree faces, reversed where the neighbour runs the other way, Dirichlet values on the domain boundary
+function tree_neighbours2d(U, p, t, cfg::Config{EQ, OR}) where {EQ, OR}
+    NV, n, T, m = length(U), size(U[1], 1), size(U[1], 3), size(U[1], 4)
+    nm = n * m
+    own = ntuple(d -> map(q -> tree_face2d(q, d), U), 4)
+    src = cat((cat((reshape(own[d][c], nm, 1, 1, T) for d in 1:4)...; dims = 3) for c in 1:NV)...; dims = 2)
+    G = reshape(reshape(src, nm * NV, 4T)[:, p.tsrc], nm, NV, 4T)
+    for (o, mask) in zip(OR, p.tmasks)
+        G = ifelse.(mask, rev(G, (1,)), G)
+    end
+    G4 = reshape(G, nm, NV, 4, T)
+    nbr = ntuple(4) do d
+        g = ntuple(c -> G4[:, c, d, :], NV)
+        isempty(cfg.boundary_fns) && return g
+        ub = pointwise(BoundaryValue(cfg.boundary_fns[1], equations(cfg)), NV, p.Xtf[d]..., zero(p.Xtf[d][1]) .+ t)
+        ntuple(c -> ifelse.(p.tbnd[d], ub[c], g[c]), NV)
+    end
+    return own, nbr
+end
+
+function rhs_trees2d!(dU, U, p, t, cfg::Config{EQ, OR, vol, SF, VF, ST, BF}) where {EQ, OR, vol, SF, VF, ST, BF}
+    if has("fused")                                       # E29: the Pallas advection kernel
+        du = rhs_fused(U, p, t, cfg)
+        dU === nothing && return du
+        foreach((d, x) -> d .= x, dU, du)
+        return nothing
+    end
+    mksf(e) = NormalFlux{length(U), SF, typeof(e)}(cfg.surface_flux, e)
+    NV, sz = length(U), size(U[1])
+    n, T, m = sz[1], sz[3], sz[4]
+    # with `dim` (weak form) the volume integral works on the (n, n, T, m, m) state as it is: flattening
+    # it made XLA relayout every array (E29 profile: copies and reshapes ~75% of the rhs!)
+    flat(q) = has("dim") && vol === :weak ? q : reshape(q, n, n, T * m^2)
+    p3 = merge(p, (; Ja = map(J -> map(flat, J), p.Ja)))
+    V = map(v -> reshape(v, sz), vol === :weak ? volume_weak(p3, cfg, map(flat, U)) : volume_fdany(p3, cfg, map(flat, U)))
+    own, nbrs = tree_neighbours2d(U, p, t, cfg)
+    surf = nothing
+    for a in 1:2
+        ed = 3 + a
+        el(A, r) = A[ntuple(k -> k == ed ? r : Colon(), 5)...]
+        Ftf = ntuple(2) do side                                               # -a and +a tree faces
+            d = 2a - 2 + side
+            F = pw(mksf, cfg, p, NV, own[d]..., nbrs[d]..., p.Ntf[d]...)
+            ntuple(c -> from_tree_face2d(F[c], d, n, m), NV)
+        end
+        if m > 1
+            uR = map(q -> nodeslice(q, a, n), U)
+            uL = map(q -> nodeslice(q, a, 1), U)
+            Fint = pw(mksf, cfg, p, NV, map(q -> el(q, 1:(m - 1)), uR)..., map(q -> el(q, 2:m), uL)...,
+                      map(q -> el(q, 1:(m - 1)), p.Nplus[a])...)
+        end
+        term = ntuple(NV) do c
+            Gplus = padel(Ftf[2][c], ed, m - 1, 0)
+            Gminus = padel(Ftf[1][c], ed, 0, m - 1)
+            if m > 1
+                Gplus = Gplus .+ padel(Fint[c], ed, 0, 1)
+                Gminus = Gminus .- padel(Fint[c], ed, 1, 0)
+            end
+            p.en[a] .* Gplus .+ p.e1[a] .* Gminus
+        end
+        surf = addt(surf, term)
+    end
+    Tt = zero(p.X[1]) .+ t
+    src_terms = ST === Nothing ? nothing :
+                pw(e -> Source{NV, ST, typeof(e)}(cfg.source_terms, e), cfg, p, NV, U..., p.X..., Tt)
+    du = ntuple(c -> src_terms === nothing ? .-p.invJ .* (V[c] .+ p.factor .* surf[c]) :
+                     .-p.invJ .* (V[c] .+ p.factor .* surf[c]) .+ src_terms[c], NV)
+    dU === nothing && return du
+    foreach((d, x) -> d .= x, dU, du)
+    return nothing
+end
+
 treeblocks() = has("trees")
 structured() = has("faces") || treeblocks()     # state not in Trixi's (n, n, n, E) layout
 function setup_any(semi, vol, RealT)
     if ndims(semi.mesh) == 2
-        treeblocks() && error("E12_OPTS=trees is 3D only")
-        p, cfg, m = has("faces") ? setup_structured(semi, vol, RealT) : setup2d(semi, vol, RealT)
+        p, cfg, m = treeblocks() ? setup_trees2d(semi, vol, RealT) :
+                    has("faces") ? setup_structured(semi, vol, RealT) : setup2d(semi, vol, RealT)
     else
         p, cfg, m = treeblocks() ? setup_trees(semi, vol, RealT) :
                     has("faces") ? setup_structured(semi, vol, RealT) : setup(semi, vol, RealT)
@@ -1663,7 +1967,8 @@ plain(x::Union{Tuple, NamedTuple}) = map(plain, x)
 plain(x) = x
 # 2D state: (n, n, E) per variable
 rhs_any!(dU, U, p, t, cfg) = ndims(U[1]) == 3 ? rhs2d!(dU, U, p, t, cfg) :
-                             treeblocks() ? rhs_trees!(dU, U, p, t, cfg) :
+                             treeblocks() ? (length(p.Ja) == 2 ? rhs_trees2d!(dU, U, p, t, cfg) :
+                                             rhs_trees!(dU, U, p, t, cfg)) :
                              has("faces") ? rhs_structured!(dU, U, p, t, cfg) : rhs!(dU, U, p, t, cfg)
 # the state in the layout of the chosen path: per variable (n, n(, n), E) or (n, n(, n), Nx, Ny(, Nz))
 function state_vars(u4, m, RealT)
@@ -1699,7 +2004,7 @@ function step!(U, dU, K, p, t, dt, cfg)
     RealT = eltype(U[1])
     for s in 1:5
         if has("fusedrk")
-            stage_fused!(U, K, p, t + RealT(CK_C[s]) * dt, dt, RealT(CK_A[s]), RealT(CK_B[s]))
+            stage_fused!(U, K, p, t + RealT(CK_C[s]) * dt, dt, RealT(CK_A[s]), RealT(CK_B[s]), cfg)
             continue
         end
         rhs_only!(dU, U, p, t + RealT(CK_C[s]) * dt, cfg)
@@ -1784,7 +2089,7 @@ function step_t!(U, dU, K, p, t, dt, cfg)
     return t + dt
 end
 function stage!(U, K, p, t, dt, a, b, c, cfg)       # one RK stage: rhs! and the update
-    has("fusedrk") && return stage_fused!(U, K, p, t + c * dt, dt, a, b)
+    has("fusedrk") && return stage_fused!(U, K, p, t + c * dt, dt, a, b, cfg)
     du = rhs_any!(nothing, U, p, t + c * dt, cfg)
     for k in eachindex(U)
         K[k] .= a .* K[k] .+ dt .* du[k]
@@ -1829,7 +2134,7 @@ function check_case(case, vol, ode)
     ch = hasfield(typeof(semi.equations), :c_h) ? 0.37 : nothing
     ch === nothing || (semi.equations = with_ch(semi.equations, ch))
     du_t, u4 = trixi_rhs(ode, t)
-    for RealT in (has("pallas") || has("fused") ? (Float32,) : (Float64, Float32))   # the Pallas kernels are Float32
+    for RealT in (has("pallas") || has("fused") || has("fusedrk") ? (Float32,) : (Float64, Float32))   # the Pallas kernels are Float32
         p, cfg, m = setup_any(semi, vol, RealT)
         ch === nothing || (p = merge(p, (; c_h = RealT(ch))))
         RealT === Float64 && describe(m)
@@ -1887,7 +2192,11 @@ function task_bench()
                           round(t_rhs, digits = 4), round(t_rhs * 1e6 / nd, digits = 3), round(tc_sim, digits = 2),
                           round(t_sim, digits = 4)), ","))
         catch err
-            println("$case $vol FAIL ", first(first(split(sprint(showerror, err), '\n')), 300))
+            # an XLA compile error starts with the whole MLIR module: show the line that says why
+            lines = filter(!isempty, strip.(split(sprint(showerror, err), '\n')))
+            i = findfirst(l -> occursin(r"RESOURCE|xhausted|memory|rror|INVALID|UNIMPLEMENTED", l) &&
+                               !startswith(l, "module"), lines)
+            println("$case $vol FAIL ", first(i === nothing ? lines[1] : lines[i], 600))
             Base.show_backtrace(stdout, catch_backtrace())
             println()
         end
