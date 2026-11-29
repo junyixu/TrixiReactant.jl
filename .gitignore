@@ -7,3 +7,11 @@ logs/
 *.log
 # Claude Code session state
 .claude/
+
+GPATH
+GRTAGS
+GTAGS
+tags
+
+# Python bytecode
+__pycache__/
