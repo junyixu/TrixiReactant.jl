@@ -42,6 +42,11 @@
 #   advflag_L   (E29) the same, initial refinement level L instead of 2 (24 trees, 24·4^L elements)
 #   advbflag_L  (E29) the same geometry and boundary values on a 4×6 brick of trees refined L times:
 #               the same element count with structured connectivity (`faces` applies)
+#   advmlflag_L (E30) advflag_L with the 12 trees of smallest centre x refined once more (trees of two
+#               levels, mortars between trees only); advmlbflag_L the same on the 4×6 brick
+#   advlrflag_L (E30) advflag_L with the half x < 1/2 of every tree refined once more (local refinement
+#               inside the trees, mortars in every tree; gather path only); advlrbflag_L on the brick
+#               (all four: 24 (4^L + 4^(L+1)) / 2 elements, Dirichlet, weak form)
 #   eulerflag[_L] p4est_2d_dgsem/elixir_euler_source_terms_nonconforming_unstructured_flag.jl without its
 #               corner refinement (conforming), initial refinement level L (default 1, as the elixir)
 # 2D nonconforming meshes, shock capturing and AMR (gather path; references from Trixi's default CPU path):
@@ -98,6 +103,8 @@ const ABLATE = env("E12_ABLATE", "")
 #           (n, n, n, m, m, m, ntrees); faces inside a tree from slices as with `faces`, faces between
 #           trees by ONE gather of whole tree faces ((n m)^2 nodes x all variables per index) plus the
 #           tree face's orientation; works for unstructured meshes (overrides `faces`)
+#           2D (E29); E30: trees of different (uniform) levels, mortars on the tree faces between levels
+#           (chosen automatically when the 2D mesh has more than one level)
 #   pallas  (E23) flux differencing by a Pallas TPU kernel (file E23_PALLAS_MLIR, see e23_pallas_fd.py)
 #   fused   (E26, with `faces`) the whole rhs! as one Pallas TPU kernel: volume, surface, Dirichlet values,
 #           source terms, Jacobian (file E26_FUSED_MLIR, see e26_pallas_fused.py; Euler 3D, Kennedy-Gruber,
@@ -179,6 +186,36 @@ function flag_mapping()
 end
 # p4est refinement callback that refines nothing: a nonconforming elixir's mesh without its refinement
 noref_p4est(p4est, which_tree, quadrant) = Cint(0)
+# E30: refine once more (non-recursively) either whole trees (REFINE_TREES, 0-based p4est tree ids)
+# or, in every tree, the quadrants in the half x < 1/2 of the tree's reference square (REFINE_HALF)
+const REFINE_TREES = Ref(Set{Int}())
+const REFINE_HALF = Ref(false)
+function refine_sel_p4est(p4est::Ptr{Trixi.p4est_t}, which_tree::Trixi.p4est_topidx_t,
+                          quadrant::Ptr{Trixi.p4est_quadrant_t})
+    q = unsafe_load(quadrant)
+    REFINE_HALF[] && return Cint(q.x < (1 << (Trixi.P4EST_MAXLEVEL - 1)))
+    return Cint(Int(which_tree) in REFINE_TREES[])
+end
+# E30 meshes on the flag geometry: level L everywhere, then half of the domain one level finer:
+#   kind "ml" (several levels): the 12 of 24 trees with the smallest centre x refined whole (mortars
+#             between trees only; each tree stays a uniform block)
+#   kind "lr" (local refinement): the half x < 1/2 of every tree refined (mortars inside every tree)
+# Both have 24 (4^L + 4^(L+1)) / 2 elements, on the unstructured (Abaqus) and on the brick mesh.
+function flag_mesh_refined(brick, L, kind)
+    mesh = brick ? P4estMesh((4, 6); polydeg = 3, mapping = flag_mapping(), periodicity = false,
+                             initial_refinement_level = L) :
+           P4estMesh{2}(flag_mesh(); polydeg = 3, mapping = flag_mapping(), initial_refinement_level = L)
+    if kind == "ml"
+        X = mesh.tree_node_coordinates
+        cx = [sum(X[1, :, :, t]) / length(X[1, :, :, t]) for t in axes(X, 4)]
+        REFINE_TREES[], REFINE_HALF[] = Set(sortperm(cx)[1:(length(cx) ÷ 2)] .- 1), false
+    else
+        REFINE_TREES[], REFINE_HALF[] = Set{Int}(), true
+    end
+    fn = @cfunction(refine_sel_p4est, Cint, (Ptr{Trixi.p4est_t}, Trixi.p4est_topidx_t, Ptr{Trixi.p4est_quadrant_t}))
+    Trixi.refine_p4est!(mesh.p4est, false, fn, C_NULL)
+    return mesh
+end
 function case_elixir(case, vol)
     if startswith(case, "cart")
         # cart<T> (T×T×T trees), cart<A>x<B>x<C>, optionally _<L>: initial refinement level L (default 1)
@@ -228,6 +265,17 @@ function case_elixir(case, vol)
         return ex("elixir_euler_source_terms_nonconforming_unstructured_curved.jl"),
                (; solver = DGSEM(polydeg = 4, surface_flux = FluxLaxFriedrichs(max_abs_speed_naive),
                                  volume_integral = volume_integral(vol)))
+    elseif occursin(r"^adv(ml|lr)b?flag_\d+$", case)   # E30: advmlflag_L, advmlbflag_L, advlrflag_L, advlrbflag_L
+        vol == "weak" || error("the advection case has a weak form volume integral only")
+        kind, brick, L = case[4:5], case[6] == 'b', parse(Int, split(case, '_')[2])
+        bc = BoundaryConditionDirichlet(initial_condition_convergence_test)
+        bcs = brick ? (; x_neg = bc, x_pos = bc, y_neg = bc, y_pos = bc) : (; all = bc)
+        return ex2("elixir_advection_unstructured_flag.jl"),
+               (; mesh_file = flag_mesh(), mesh = flag_mesh_refined(brick, L, kind), boundary_conditions = bcs,
+                # CFL 1.4 of the conforming elixir is too close to the limit with mortars (Float32 runs
+                # drift from Trixi's Float64 by up to 100% in linf); 0.7 as Trixi's mortar flag elixir
+                # elixir_advection_amr_unstructured_flag.jl
+                stepsize_callback = StepsizeCallback(cfl = 0.7))
     elseif case == "advflag"
         vol == "weak" || error("the advection case has a weak form volume integral only")
         return ex2("elixir_advection_unstructured_flag.jl"), (; mesh_file = flag_mesh())
@@ -1943,11 +1991,346 @@ function rhs_trees2d!(dU, U, p, t, cfg::Config{EQ, OR, vol, SF, VF, ST, BF}) whe
     return nothing
 end
 
+# ---------------------------------------------------------------- 2D tree blocks of several levels (E30)
+# Every tree uniformly refined, but trees may have different levels (consecutive ones; neighbouring
+# trees differ by at most one, p4est's 2:1 balance). Trees grouped by level, group g has T_g trees of
+# m_g × m_g elements; the state is ONE tuple of all groups' variables, group-major:
+# U[(g - 1) NV + c] is (n, n, T_g, m_g, m_g). Inside a tree as E29. A tree face meets
+#   a tree face of the same level   neighbour values by one gather of whole tree faces (as E29)
+#   a coarser tree face             the fine face is a row of small mortar faces: its neighbour values
+#                                   are the coarse face's L2 projection (Trixi's `prolong2mortars!`),
+#                                   from the same gather (the pool holds the coarser group's projected faces)
+#   a finer tree face               the coarse face is a row of large mortar faces: its flux is -2 x the
+#                                   reverse projection of the fine side's fluxes, gathered from the finer
+#                                   group (Trixi's mortar flux, computed once, on the fine side)
+#   the domain boundary             Dirichlet values
+# With LGL nodes Fu = Fl reversed in both indices (and Ru, Rl), so a reversed tree face is handled by
+# reversing the whole projected face: one index map per tree face, identity or reversal.
+
+# tree and level of every element (trees in order, each covering its reference square once), the
+# element coordinates inside its tree; errors unless every tree is uniformly refined
+function tree_order2d_ml(mm)
+    lev = Trixi.current_element_levels(mm.mesh, mm.solver, mm.cache)
+    T = size(mm.mesh.tree_node_coordinates)[end]
+    maxl = maximum(lev)
+    tree, tlev, firste = zeros(Int, mm.E), zeros(Int, T), zeros(Int, T)
+    t, acc = 1, 0
+    for e in 1:mm.E
+        acc == 0 && (firste[t] = e; tlev[t] = lev[e])
+        lev[e] == tlev[t] || error("E12_OPTS=trees needs every tree uniformly refined (tree $t)")
+        tree[e] = t
+        acc += 4^(maxl - lev[e])
+        acc == 4^maxl && (t += 1; acc = 0)
+    end
+    @assert t == T + 1
+    coord = fill((0, 0), mm.E)
+    for t in 1:T
+        m = 2^tlev[t]
+        es = firste[t]:(firste[t] + m^2 - 1)
+        seen, queue = Set([firste[t]]), [firste[t]]
+        while !isempty(queue)
+            e = popfirst!(queue)
+            for d in 1:4
+                sl = d + 4 * (e - 1)
+                s = mm.src[sl]
+                (s > mm.S || s == sl) && continue          # boundary, small or large mortar face
+                d2, e2 = mod1(s, 4), (s - 1) ÷ 4 + 1
+                tree[e2] == t || continue
+                @assert d2 == opposite(d) && mm.code[sl] == 1 "elements of one tree share its frame"
+                c = coord[e] .+ STEP2D[d]
+                if e2 in seen
+                    @assert coord[e2] == c
+                else
+                    coord[e2] = c
+                    push!(seen, e2)
+                    push!(queue, e2)
+                end
+            end
+        end
+        @assert length(seen) == m^2
+        lo = reduce((a, b) -> min.(a, b), coord[es])
+        foreach(e -> coord[e] = coord[e] .- lo .+ 1, es)
+    end
+    return tree, tlev, coord
+end
+
+function setup_mltrees2d(semi, vol, RealT)
+    mm = mesh_arrays2d(semi; mortars = true)
+    vol == "weak" || error("E30: weak form only")
+    length(mm.bgroups) <= 1 || error("E12_OPTS=trees supports one Dirichlet boundary function")
+    tree, tlev, coord = tree_order2d_ml(mm)
+    @unpack n, solver, cache = mm
+    NV = nvariables(mm.equations)
+    basis = solver.basis
+    lv = sort(unique(tlev))
+    G = length(lv)
+    lv == lv[1]:lv[end] || error("E30: the tree levels must be consecutive, got $lv")
+    gtrees = [findall(==(l), tlev) for l in lv]           # trees of each group, in tree order
+    gof = zeros(Int, length(tlev)); iof = zeros(Int, length(tlev))   # group and index in it of each tree
+    for g in 1:G, (i, t) in enumerate(gtrees[g])
+        gof[t], iof[t] = g, i
+    end
+    perms = map(1:G) do g
+        m = 2^lv[g]
+        P = zeros(Int, length(gtrees[g]), m, m)
+        for e in 1:mm.E
+            gof[tree[e]] == g && (P[iof[tree[e]], coord[e]...] = e)
+        end
+        @assert all(>(0), P)
+        P
+    end
+    small = Dict{Int, Tuple{Int, Int}}()                  # small mortar slot -> (position, mortar)
+    large = Dict{Int, Int}()                              # large mortar slot -> mortar
+    if mm.mort !== nothing
+        for mo in 1:mm.mort.M
+            for pos in 1:2
+                small[mm.mort.msmall[pos, mo]] = (pos, mo)
+            end
+            large[mm.mort.mlarge[mo]] = mo
+        end
+    end
+    X = cache.elements.node_coordinates
+    Ja = cache.elements.contravariant_vectors
+    # the face of tree t in direction d: kind (:bnd, :same, :small, :large), the neighbour tree face
+    # and the index map along the face (node P of this face <-> node Q of the neighbour's face, or of
+    # the coarse face's projection for :small, or of this face's projection for :large)
+    function tree_face_info(t, d)
+        g = gof[t]
+        m = 2^lv[g]
+        a = (d + 1) >> 1
+        layer = isodd(d) ? 1 : m
+        kinds, nbr, pmap = Set{Symbol}(), nothing, Int[]
+        for B in 1:m
+            e = perms[g][iof[t], (a == 1 ? (layer, B) : (B, layer))...]
+            sl = d + 4 * (e - 1)
+            if haskey(small, sl)                          # fine side: the large face is the neighbour
+                pos, mo = small[sl]
+                ls = mm.mort.mlarge[mo]
+                d2, e2 = mod1(ls, 4), (ls - 1) ÷ 4 + 1
+                B2 = coord[e2][3 - ((d2 + 1) >> 1)]
+                push!(kinds, :small)
+                rev = mm.mort.mcode[mo] == 2
+                append!(pmap, ((rev ? 2n + 1 - (l + n * (pos - 1)) : l + n * (pos - 1)) + 2n * (B2 - 1) for l in 1:n))
+            elseif haskey(large, sl)                      # coarse side: the small faces are the neighbours
+                mo = large[sl]
+                rev = mm.mort.mcode[mo] == 2
+                d2, e2 = mod1(mm.mort.msmall[1, mo], 4), (mm.mort.msmall[1, mo] - 1) ÷ 4 + 1
+                q = zeros(Int, 2n)
+                for pos in 1:2
+                    ss = mm.mort.msmall[pos, mo]
+                    ds_, es_ = mod1(ss, 4), (ss - 1) ÷ 4 + 1
+                    @assert (ds_, tree[es_]) == (d2, tree[e2]) "the two small faces of a mortar lie on one tree face"
+                    Bf = coord[es_][3 - ((ds_ + 1) >> 1)]
+                    for l in 1:n
+                        # this face's projected node (B, h, l') holds the fine flux at fine node l + n (Bf - 1)
+                        Q = rev ? 2n + 1 - (l + n * (pos - 1)) : l + n * (pos - 1)
+                        q[Q] = l + n * (Bf - 1)
+                    end
+                end
+                push!(kinds, :large)
+                append!(pmap, q)
+            else
+                s = mm.src[sl]
+                if s > mm.S
+                    push!(kinds, :bnd)
+                    continue
+                end
+                d2, e2 = mod1(s, 4), (s - 1) ÷ 4 + 1
+                B2 = coord[e2][3 - ((d2 + 1) >> 1)]
+                push!(kinds, :same)
+                append!(pmap, ((mm.code[sl] == 1 ? l : n + 1 - l) + n * (B2 - 1) for l in 1:n))
+            end
+            t2 = tree[e2]
+            @assert t2 != t "a tree face cannot meet its own tree"
+            nbr === nothing && (nbr = (d2, t2))
+            @assert nbr == (d2, t2) "a tree face meets exactly one tree face"
+        end
+        length(kinds) == 1 || error("tree face ($t, $d) mixes $(kinds)")
+        kind = only(kinds)
+        kind === :bnd && return (; kind, nbr = (0, 0), code = 1)
+        N = length(pmap)
+        code = pmap == 1:N ? 1 : pmap == N:-1:1 ? 2 : error("tree face ($t, $d): neither the same nor the reversed order")
+        kind === :small && @assert gof[nbr[2]] == gof[t] - 1
+        kind === :large && @assert gof[nbr[2]] == gof[t] + 1
+        kind === :same && @assert gof[nbr[2]] == gof[t]
+        return (; kind, nbr, code)
+    end
+    unit(d, i) = (v = zeros(RealT, ntuple(k -> k == d ? n : 1, 3)); v[ntuple(k -> k == d ? i : 1, 3)...] = 1; v)
+    nlarge, nsmall, nrevm = 0, 0, 0
+    groups = map(1:G) do g
+        m, Tg = 2^lv[g], length(gtrees[g])
+        lex = vec(perms[g])
+        blk(A) = RealT.(reshape(A[:, :, lex], n, n, Tg, m, m))
+        function face_normals(d)
+            a = (d + 1) >> 1
+            fsz = ntuple(k -> k == a ? 1 : n, 2)
+            return ntuple(j -> RealT.(reshape(mm.nrm[j, :, [d + 4 * (e - 1) for e in lex]], fsz..., Tg, m, m)), 2)
+        end
+        nm = n * m
+        Ntf = ntuple(_ -> ntuple(_ -> zeros(RealT, nm, Tg), 2), 4)
+        Xtf = ntuple(_ -> ntuple(_ -> zeros(RealT, nm, Tg), 2), 4)
+        Tc = g > 1 ? length(gtrees[g - 1]) : 0
+        tsrc, tcode = collect(1:(4Tg)), ones(Int, 4Tg)    # into [own faces (4T_g); coarser group's projected faces]
+        lsrc, lcode = ones(Int, 4Tg), ones(Int, 4Tg)      # into the finer group's tree face fluxes
+        tbnd, tlarge = falses(4Tg), falses(4Tg)
+        for (i, t) in enumerate(gtrees[g]), d in 1:4
+            a = (d + 1) >> 1
+            layer = isodd(d) ? 1 : m
+            for B in 1:m
+                e = perms[g][i, (a == 1 ? (layer, B) : (B, layer))...]
+                for l in 1:n, j in 1:2
+                    Ntf[d][j][l + n * (B - 1), i] = mm.nrm[j, l, d + 4 * (e - 1)]
+                    Xtf[d][j][l + n * (B - 1), i] = X[j, face_node2d(d, l, n)..., e]
+                end
+            end
+            info = tree_face_info(t, d)
+            k = d + 4 * (i - 1)
+            d2, t2 = info.nbr
+            if info.kind === :bnd
+                tbnd[k] = true
+            elseif info.kind === :same
+                tsrc[k], tcode[k] = d2 + 4 * (iof[t2] - 1), info.code
+            elseif info.kind === :small
+                tsrc[k], tcode[k] = 4Tg + d2 + 4 * (iof[t2] - 1), info.code
+                nsmall += 1
+            else
+                lsrc[k], lcode[k], tlarge[k] = d2 + 4 * (iof[t2] - 1), info.code, true
+                nlarge += 1
+            end
+            info.code == 2 && info.kind !== :same && (nrevm += 1)
+        end
+        (; Ja = ntuple(i -> ntuple(j -> blk(Ja[j, i, :, :, :]), 2), 2),
+         invJ = blk(cache.elements.inverse_jacobian), X = ntuple(j -> blk(X[j, :, :, :]), 2),
+         Nminus = ntuple(a -> face_normals(2a - 1), 2), Nplus = ntuple(a -> face_normals(2a), 2),
+         Ntf, Xtf, tsrc = Int32.(tsrc), trev = reshape(tcode .== 2, 1, 1, 4Tg),
+         tbnd = ntuple(d -> reshape(tbnd[d:4:end], 1, Tg), 4),
+         lsrc = Int32.(lsrc), lrev = reshape(lcode .== 2, 1, 1, 4Tg),
+         tlarge = ntuple(d -> reshape(tlarge[d:4:end], 1, Tg), 4))
+    end
+    ml = solver.mortar
+    p = (; groups = Tuple(groups),
+         dhat = RealT.(basis.derivative_hat), e1 = ntuple(d -> unit(d, 1), 2), en = ntuple(d -> unit(d, n), 2),
+         factor = RealT(basis.inverse_weights[1]),
+         Fl = RealT.(ml.forward_lower), Fu = RealT.(ml.forward_upper),
+         Rl = RealT.(ml.reverse_lower), Ru = RealT.(ml.reverse_upper))
+    surface_flux = solver.surface_integral.surface_flux
+    bfns = isempty(mm.bgroups) ? () : (mm.bgroups[1].fn,)
+    # tree face reversals are applied with masks for every kind, so the orientation tuple is unused here
+    cfg = make_config(real_equations(mm.equations, RealT), (), vol, surface_flux, nothing, semi.source_terms, bfns)
+    println("  trees (E30): ", join(("level $(lv[g]): $(length(gtrees[g])) trees of $(2^lv[g])^2" for g in 1:G), ", "),
+            "; tree faces: ", nsmall, " small + ", nlarge, " large mortar rows (",
+            nrevm, " reversed)")
+    return p, cfg, merge(mm, (; perms = Tuple(perms), NV, ml = true))
+end
+
+# own tree faces [d][c] (n m, T) of a group (E29's `tree_face2d`), and their L2 projections onto the
+# twice finer face (n 2m, T): element B's face to nodes (l, h, B), h = 1 lower and 2 upper half
+function project_face2d(F, p)
+    nm, T = size(F)
+    n = size(p.Fl, 1)
+    A = reshape(F, n, :)
+    PL, PU = reshape(p.Fl * A, n, 1, nm ÷ n, T), reshape(p.Fu * A, n, 1, nm ÷ n, T)
+    return reshape(cat(PL, PU; dims = 2), 2nm, T)
+end
+# -2 x reverse projection of fluxes on the twice finer face (n 2m, ...) back onto the face (n m, ...)
+function reverse_project2d(F, p)
+    n = size(p.Rl, 1)
+    rest = size(F)[2:end]
+    G = reshape(F, n, 2, :)
+    R = -2 .* (p.Rl * G[:, 1, :] .+ p.Ru * G[:, 2, :])
+    return reshape(R, size(F, 1) ÷ 2, rest...)
+end
+# stack [d][c] (len, T) as (len, NV, 4T), slot d + 4(t - 1)
+stack_faces(F, NV) = cat((cat((reshape(F[d][c], size(F[d][c], 1), 1, 1, :) for d in 1:4)...; dims = 3) for c in 1:NV)...;
+                         dims = 2) |> x -> reshape(x, size(x, 1), NV, :)
+
+function rhs_mltrees2d!(dU, U, p, t, cfg::Config{EQ, OR, vol, SF, VF, ST, BF}) where {EQ, OR, vol, SF, VF, ST, BF}
+    G = length(p.groups)
+    NV = length(U) ÷ G
+    mksf(e) = NormalFlux{NV, SF, typeof(e)}(cfg.surface_flux, e)
+    Ug = ntuple(g -> ntuple(c -> U[(g - 1) * NV + c], NV), G)
+    own = ntuple(g -> ntuple(d -> map(q -> tree_face2d(q, d), Ug[g]), 4), G)
+    # 1. tree face fluxes of every group, with same-level neighbours and projected coarser faces
+    Ftf = ntuple(G) do g
+        pg = p.groups[g]
+        Tg = size(Ug[g][1], 3)
+        nm = size(own[g][1][1], 1)
+        blocks = Any[stack_faces(own[g], NV)]
+        g > 1 && push!(blocks, stack_faces(ntuple(d -> map(F -> project_face2d(F, p), own[g - 1][d]), 4), NV))
+        pool = cat(blocks...; dims = 3)
+        Gn = reshape(reshape(pool, nm * NV, :)[:, pg.tsrc], nm, NV, 4Tg)
+        Gn = ifelse.(pg.trev, rev(Gn, (1,)), Gn)
+        G4 = reshape(Gn, nm, NV, 4, Tg)
+        ntuple(4) do d
+            nb = ntuple(c -> G4[:, c, d, :], NV)
+            if !isempty(cfg.boundary_fns)
+                ub = pointwise(BoundaryValue(cfg.boundary_fns[1], equations(cfg)), NV, pg.Xtf[d]...,
+                               zero(pg.Xtf[d][1]) .+ t)
+                nb = ntuple(c -> ifelse.(pg.tbnd[d], ub[c], nb[c]), NV)
+            end
+            pw(mksf, cfg, pg, NV, own[g][d]..., nb..., pg.Ntf[d]...)
+        end
+    end
+    # 2. coarse sides of mortar rows: -2 x reverse projection of the finer group's fluxes
+    Fall = ntuple(G) do g
+        g == G && return Ftf[g]
+        pg = p.groups[g]
+        Tg = size(Ug[g][1], 3)
+        pool = stack_faces(Ftf[g + 1], NV)
+        n2m = size(pool, 1)
+        Gf = reshape(reshape(pool, n2m * NV, :)[:, pg.lsrc], n2m, NV, 4Tg)
+        Gf = ifelse.(pg.lrev, rev(Gf, (1,)), Gf)
+        L4 = reshape(reverse_project2d(Gf, p), n2m ÷ 2, NV, 4, Tg)
+        ntuple(d -> ntuple(c -> ifelse.(pg.tlarge[d], L4[:, c, d, :], Ftf[g][d][c]), NV), 4)
+    end
+    # 3. per group as E29: volume, faces inside the trees, tree face fluxes
+    out = ntuple(G) do g
+        pg, Ugg = p.groups[g], Ug[g]
+        sz = size(Ugg[1])
+        n, T, m = sz[1], sz[3], sz[4]
+        flat(q) = has("dim") ? q : reshape(q, n, n, T * m^2)
+        pv = (; Ja = map(J -> map(flat, J), pg.Ja), dhat = p.dhat)
+        V = map(v -> reshape(v, sz), volume_weak(pv, cfg, map(flat, Ugg)))
+        surf = nothing
+        for a in 1:2
+            ed = 3 + a
+            el(A, r) = A[ntuple(k -> k == ed ? r : Colon(), 5)...]
+            Fb = ntuple(side -> ntuple(c -> from_tree_face2d(Fall[g][2a - 2 + side][c], 2a - 2 + side, n, m), NV), 2)
+            if m > 1
+                uR = map(q -> nodeslice(q, a, n), Ugg)
+                uL = map(q -> nodeslice(q, a, 1), Ugg)
+                Fint = pw(mksf, cfg, pg, NV, map(q -> el(q, 1:(m - 1)), uR)..., map(q -> el(q, 2:m), uL)...,
+                          map(q -> el(q, 1:(m - 1)), pg.Nplus[a])...)
+            end
+            term = ntuple(NV) do c
+                Gplus = padel(Fb[2][c], ed, m - 1, 0)
+                Gminus = padel(Fb[1][c], ed, 0, m - 1)
+                if m > 1
+                    Gplus = Gplus .+ padel(Fint[c], ed, 0, 1)
+                    Gminus = Gminus .- padel(Fint[c], ed, 1, 0)
+                end
+                p.en[a] .* Gplus .+ p.e1[a] .* Gminus
+            end
+            surf = addt(surf, term)
+        end
+        Tt = zero(pg.X[1]) .+ t
+        src_terms = ST === Nothing ? nothing :
+                    pw(e -> Source{NV, ST, typeof(e)}(cfg.source_terms, e), cfg, pg, NV, Ugg..., pg.X..., Tt)
+        ntuple(c -> src_terms === nothing ? .-pg.invJ .* (V[c] .+ p.factor .* surf[c]) :
+                    .-pg.invJ .* (V[c] .+ p.factor .* surf[c]) .+ src_terms[c], NV)
+    end
+    du = Tuple(Iterators.flatten(out))
+    dU === nothing && return du
+    foreach((d, x) -> d .= x, dU, du)
+    return nothing
+end
+
 treeblocks() = has("trees")
+one_level(semi) = length(unique(Trixi.current_element_levels(semi.mesh, semi.solver, semi.cache))) == 1
 structured() = has("faces") || treeblocks()     # state not in Trixi's (n, n, n, E) layout
 function setup_any(semi, vol, RealT)
     if ndims(semi.mesh) == 2
-        p, cfg, m = treeblocks() ? setup_trees2d(semi, vol, RealT) :
+        p, cfg, m = treeblocks() ? (one_level(semi) ? setup_trees2d(semi, vol, RealT) : setup_mltrees2d(semi, vol, RealT)) :
                     has("faces") ? setup_structured(semi, vol, RealT) : setup2d(semi, vol, RealT)
     else
         p, cfg, m = treeblocks() ? setup_trees(semi, vol, RealT) :
@@ -1967,6 +2350,7 @@ plain(x::Union{Tuple, NamedTuple}) = map(plain, x)
 plain(x) = x
 # 2D state: (n, n, E) per variable
 rhs_any!(dU, U, p, t, cfg) = ndims(U[1]) == 3 ? rhs2d!(dU, U, p, t, cfg) :
+                             haskey(p, :groups) ? rhs_mltrees2d!(dU, U, p, t, cfg) :
                              treeblocks() ? (length(p.Ja) == 2 ? rhs_trees2d!(dU, U, p, t, cfg) :
                                              rhs_trees!(dU, U, p, t, cfg)) :
                              has("faces") ? rhs_structured!(dU, U, p, t, cfg) : rhs!(dU, U, p, t, cfg)
@@ -1974,8 +2358,24 @@ rhs_any!(dU, U, p, t, cfg) = ndims(U[1]) == 3 ? rhs2d!(dU, U, p, t, cfg) :
 function state_vars(u4, m, RealT)
     U = split_vars(u4, RealT)
     structured() || return U
+    if haskey(m, :perms)        # E30: all groups' variables, group-major
+        return Tuple(reshape(q[:, :, vec(P)], size(q, 1), size(q, 2), size(P)...) for P in m.perms for q in U)
+    end
     ND = ndims(U[1]) - 1
     return map(q -> reshape(q[ntuple(_ -> Colon(), ND)..., vec(m.perm)], size(q)[1:ND]..., size(m.perm)...), U)
+end
+# all variables back to Trixi's element order from host arrays of the state
+function trixi_vars(Uh, m)
+    haskey(m, :perms) || return map(q -> trixi_order(q, m), Uh)
+    NV = m.NV
+    return ntuple(NV) do c
+        q1 = Uh[c]
+        out = similar(q1, size(q1, 1), size(q1, 2), m.E)
+        for (g, P) in enumerate(m.perms)
+            out[:, :, vec(P)] .= reshape(Uh[(g - 1) * NV + c], size(q1, 1), size(q1, 2), :)
+        end
+        out
+    end
 end
 # back to Trixi's element order, (n, n(, n), E)
 function trixi_order(q, m)
@@ -2044,6 +2444,11 @@ struct MaxSpeeds{EQ}; eq::EQ; end                     # max_abs_speeds(u, equati
 (f::MaxSpeeds)(u...) = Trixi.max_abs_speeds(SVector(u), f.eq)
 
 function max_dt_array(p, cfg, U)
+    if haskey(p, :groups)       # E30: the smallest over the groups of tree blocks
+        G = length(p.groups)
+        NV = length(U) ÷ G
+        return reduce(min, ntuple(g -> max_dt_array(p.groups[g], cfg, U[((g - 1) * NV + 1):(g * NV)]), G))
+    end
     eq = equations(cfg)
     n, ND = size(U[1], 1), length(p.Ja)
     aJ = abs.(p.invJ)
@@ -2143,7 +2548,8 @@ function check_case(case, vol, ode)
         rp = Reactant.to_rarray(p)
         fc = config(() -> @compile(sync = true, rhs_only!(dU, U, rp, RealT(t), cfg)))
         fc(dU, U, rp, RealT(t), cfg)
-        err = maximum(maximum(abs, trixi_order(Float64.(Array(dU[c])), m) .- selectdim(du_t, 1, c)) for c in eachindex(dU))
+        dUt = trixi_vars(map(q -> Float64.(Array(q)), dU), m)
+        err = maximum(maximum(abs, dUt[c] .- selectdim(du_t, 1, c)) for c in eachindex(dUt))
         @printf("check %-6s %-4s %-7s %s max|du - du_Trixi| / max|du_Trixi| = %.2e\n", case, vol, RealT,
                 optstr(), err / maximum(abs, du_t))
         flush(stdout)
@@ -2311,7 +2717,7 @@ verdict(a, b) = @sprintf("rel. diff l2 %.1e, linf %.1e -> %s", reldiff(a.l2, b.l
 
 # Trixi's error norms (its AnalysisCallback, Float64 on the CPU) of our final state
 function error_norms(semi, U, m, t)
-    u4 = stack(c -> trixi_order(Float64.(Array(U[c])), m), eachindex(U); dims = 1)
+    u4 = stack(trixi_vars(map(q -> Float64.(Array(q)), U), m); dims = 1)
     cb = AnalysisCallback(semi)
     l2, linf = Trixi.calc_error_norms(vec(u4), t, cb.affect!.analyzer, semi, cb.affect!.cache)
     return (; l2 = Float64.(collect(l2)), linf = Float64.(collect(linf)))
