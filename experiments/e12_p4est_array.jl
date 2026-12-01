@@ -47,6 +47,10 @@
 #   advlrflag_L (E30) advflag_L with the half x < 1/2 of every tree refined once more (local refinement
 #               inside the trees, mortars in every tree; gather path only); advlrbflag_L on the brick
 #               (all four: 24 (4^L + 4^(L+1)) / 2 elements, Dirichlet, weak form)
+#   advcube_L   (E31, 3D) p4est_3d_dgsem/elixir_advection_unstructured_curved.jl (68 unstructured trees, curved)
+#               refined L times (68·8^L elements); advbcube_L the same mapping on a 4×4×4 brick (64·8^L)
+#   advmlcube_L / advlrcube_L (E31) as E30's ml / lr in 3D (CFL 0.6, gather path only); advmlbcube_L,
+#               advlrbcube_L on the brick
 #   eulerflag[_L] p4est_2d_dgsem/elixir_euler_source_terms_nonconforming_unstructured_flag.jl without its
 #               corner refinement (conforming), initial refinement level L (default 1, as the elixir)
 # 2D nonconforming meshes, shock capturing and AMR (gather path; references from Trixi's default CPU path):
@@ -216,6 +220,45 @@ function flag_mesh_refined(brick, L, kind)
     Trixi.refine_p4est!(mesh.p4est, false, fn, C_NULL)
     return mesh
 end
+
+# E31: the 3D counterpart, p4est_3d_dgsem/elixir_advection_unstructured_curved.jl: an Abaqus cube
+# [-1, 1]^3 of 68 unstructured trees, curved by the elixir's mapping (applied to the straight trees);
+# the "structured" mesh is the same mapping on a 4×4×4 brick of trees (64 trees: 68 has no brick shape)
+cube_mesh() = Trixi.download("https://gist.githubusercontent.com/efaulhaber/d45c8ac1e248618885fa7cc31a50ab40/raw/37fba24890ab37cfa49c39eae98b44faf4502882/cube_unstructured_1.inp",
+                             joinpath(tempdir(), "cube_unstructured_1.inp"))
+function cube_mapping(xi, eta, zeta)   # copied from the elixir
+    y = eta + 1 / 6 * (cos(1.5 * pi * (2 * xi - 3) / 3) * cos(0.5 * pi * (2 * eta - 3) / 3) *
+                       cos(0.5 * pi * (2 * zeta - 3) / 3))
+    x = xi + 1 / 6 * (cos(0.5 * pi * (2 * xi - 3) / 3) * cos(2 * pi * (2 * y - 3) / 3) *
+                      cos(0.5 * pi * (2 * zeta - 3) / 3))
+    z = zeta + 1 / 6 * (cos(0.5 * pi * (2 * x - 3) / 3) * cos(pi * (2 * y - 3) / 3) *
+                        cos(0.5 * pi * (2 * zeta - 3) / 3))
+    return SVector(x, y, z)
+end
+function refine_sel_p8est(p8est::Ptr{Trixi.p8est_t}, which_tree::Trixi.p4est_topidx_t,
+                          quadrant::Ptr{Trixi.p8est_quadrant_t})
+    q = unsafe_load(quadrant)
+    REFINE_HALF[] && return Cint(q.x < (1 << (Trixi.P8EST_MAXLEVEL - 1)))
+    return Cint(Int(which_tree) in REFINE_TREES[])
+end
+# level L everywhere; kind "ml": the half of the trees with the smallest centre x one level finer
+# (mortars between trees), "lr": the half x < 1/2 of every tree's reference cube (mortars in every tree)
+function cube_mesh_refined(brick, L, kind)
+    mesh = brick ? P4estMesh((4, 4, 4); polydeg = 3, mapping = cube_mapping, periodicity = false,
+                             initial_refinement_level = L) :
+           P4estMesh{3}(cube_mesh(); polydeg = 3, mapping = cube_mapping, initial_refinement_level = L)
+    isempty(kind) && return mesh
+    if kind == "ml"
+        X = mesh.tree_node_coordinates
+        cx = [sum(X[1, :, :, :, t]) / length(X[1, :, :, :, t]) for t in axes(X, 5)]
+        REFINE_TREES[], REFINE_HALF[] = Set(sortperm(cx)[1:(length(cx) ÷ 2)] .- 1), false
+    else
+        REFINE_TREES[], REFINE_HALF[] = Set{Int}(), true
+    end
+    fn = @cfunction(refine_sel_p8est, Cint, (Ptr{Trixi.p8est_t}, Trixi.p4est_topidx_t, Ptr{Trixi.p8est_quadrant_t}))
+    Trixi.refine_p4est!(mesh.p4est, false, fn, C_NULL)
+    return mesh
+end
 function case_elixir(case, vol)
     if startswith(case, "cart")
         # cart<T> (T×T×T trees), cart<A>x<B>x<C>, optionally _<L>: initial refinement level L (default 1)
@@ -265,6 +308,18 @@ function case_elixir(case, vol)
         return ex("elixir_euler_source_terms_nonconforming_unstructured_curved.jl"),
                (; solver = DGSEM(polydeg = 4, surface_flux = FluxLaxFriedrichs(max_abs_speed_naive),
                                  volume_integral = volume_integral(vol)))
+    elseif occursin(r"^adv(ml|lr)?b?cube_\d+$", case)
+        # E31 (3D E29/E30): advcube_L, advbcube_L (uniform), advmlcube_L, advmlbcube_L, advlrcube_L, advlrbcube_L
+        vol == "weak" || error("the advection case has a weak form volume integral only")
+        kind = startswith(case, "advml") ? "ml" : startswith(case, "advlr") ? "lr" : ""
+        brick = occursin("bcube", case)
+        L = parse(Int, split(case, '_')[2])
+        bc = BoundaryConditionDirichlet(initial_condition_convergence_test)
+        bcs = brick ? (; x_neg = bc, x_pos = bc, y_neg = bc, y_pos = bc, z_neg = bc, z_pos = bc) : (; all = bc)
+        kw = (; mesh_file = cube_mesh(), mesh = cube_mesh_refined(brick, L, kind), boundary_conditions = bcs)
+        # with mortars: half the elixir's CFL 1.2, as E30 had to for the flag mesh (Trixi 0.7 vs 1.4)
+        isempty(kind) || (kw = merge(kw, (; stepsize_callback = StepsizeCallback(cfl = 0.6))))
+        return ex("elixir_advection_unstructured_curved.jl"), kw
     elseif occursin(r"^adv(ml|lr)b?flag_\d+$", case)   # E30: advmlflag_L, advmlbflag_L, advlrflag_L, advlrbflag_L
         vol == "weak" || error("the advection case has a weak form volume integral only")
         kind, brick, L = case[4:5], case[6] == 'b', parse(Int, split(case, '_')[2])

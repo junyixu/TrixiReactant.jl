@@ -1,6 +1,6 @@
 # E30：每棵树加密程度不同、局部加密和 mortar（E29 的续）
 
-状态（2026-11-30）：代码和正确性检查做完，TPU v5e 和 A40 的 benchmark 在跑。结果写到 `notes/2026-11-30-e30-nonuniform-refinement-mortars.md`，报告在 TrixiReactantSlides 的 `2026-12-unstructured/`。
+状态（2026-11-30）：代码和正确性检查做完，TPU v5e 和 A40 的 benchmark 在跑。结果写到 `notes/2026-11-30-e30-nonuniform-refinement-mortars.md`，报告在 TrixiReactantSlides 的 `2026-11-unstructured/`。
 
 ## 问题
 
