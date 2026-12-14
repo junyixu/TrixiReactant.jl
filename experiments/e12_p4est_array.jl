@@ -84,12 +84,17 @@
 # E12_ABLATE=nogather replaces the neighbour gather by the own faces (wrong results; measures
 # what the gather costs).
 # usage (TrixiDocker image): julia experiments/e12_p4est_array.jl <tpu|gpu|cpu> <task> [args...]
-using Reactant, Trixi, Printf, LinearAlgebra, StaticArrays
+using Reactant, Trixi, Printf, LinearAlgebra, StaticArrays, Serialization
 using Trixi: nnodes, nvariables, nelements, indices2direction, get_normal_direction,
              index_to_start_step_3d, surface_indices
 
 const BACKEND = get(ARGS, 1, "tpu")
 const TASK = get(ARGS, 2, "check")
+# E24 on several hosts (e.g. v5litepod-16): E24_DIST=1 on every worker, Reactant with the IFRT runtime
+# (`xla_runtime = "IFRT"` preference); the workers are found from the TPU VM metadata
+const DIST = get(ENV, "E24_DIST", "") == "1"
+DIST && Reactant.Distributed.initialize()
+const MESH2D = get(ENV, "E24_MESH", "") == "2d"
 Reactant.set_default_backend(BACKEND)
 arg(i, default) = get(ARGS, i + 2, default)
 parse_list(s) = split(s, ',')
@@ -3208,12 +3213,15 @@ end
 # the small arrays (operators, unit vectors) are replicated; XLA's SPMD partitioner adds the
 # communication for the face slices that cross chips. Time of one rhs! per number of chips, and the
 # result compared with the first one.
+reldiff(a, b) = maximum(abs.(a .- b)) / maximum(abs.(b))
 function task_shard()
     cases, vols = parse_list(arg(1, "cart64x32x16")), parse_list(arg(2, "weak,fd"))
     devs = collect(Reactant.devices())
-    ndevs = parse.(Int, parse_list(arg(3, "1,$(length(devs))")))
+    # chips: e.g. 1,2,4 or 16,16m (a trailing m: the E24_MESH=2d device mesh for this entry)
+    toks = parse_list(arg(3, "1,$(length(devs))"))
+    ndevs = parse.(Int, rstrip.(toks, 'm'))
     RealT = Float32
-    println("devices: ", length(devs), "  ", devs)
+    println("devices: ", length(devs), "  ", devs, DIST ? "  process $(Reactant.Distributed.local_rank()) of $(Reactant.Distributed.num_processes())" : "")
     println("CSV,task,case,elements,volume,opts,chips,compile_s,rhs_ms,maxdiff")
     for case in cases, vol in vols
         try
@@ -3225,14 +3233,30 @@ function task_shard()
             Uh = state_vars(u4, m, RealT)
             NE = 2 * length(p.Ja)                        # ndims of the arrays with element dimensions
             ref = nothing
-            for nd in ndevs
+            # the first single-host result is saved, so a multi-host run (E24_DIST=1, where du is not
+            # addressable from one process) can compare with it on the devices
+            reffile = "logs/e24ref_$(case)_$(vol).bin"
+            DIST && isfile(reffile) && (ref = open(Serialization.deserialize, reffile))
+            refdev = nothing                             # DIST without a reference file: the first result, kept on the devices
+            for (nd, tok) in zip(ndevs, toks)
+              m2 = MESH2D || endswith(tok, 'm')
               try                                        # one chip: plain (unsharded) arrays
-                mesh = Reactant.Sharding.Mesh(devs[1:nd], (:x,))
-                cut(A) = ndims(A) == NE && size(A, NE) % nd == 0
+                # E24_MESH=2d: a sqrt(nd) × sqrt(nd) device mesh over the last two element dimensions
+                # (smaller faces to exchange than slabs: 4 × 4 chips → each chip a 1/4 × 1/4 column)
+                if m2 && nd > 1
+                    a = isqrt(nd); @assert a * a == nd "E24_MESH=2d needs a square number of chips"
+                    mesh = Reactant.Sharding.Mesh(reshape(devs[1:nd], a, a), (:y, :z))
+                    cut = A -> ndims(A) == NE && size(A, NE - 1) % a == 0 && size(A, NE) % a == 0
+                    spec = A -> (ntuple(_ -> nothing, ndims(A) - 2)..., :y, :z)
+                else
+                    mesh = Reactant.Sharding.Mesh(devs[1:nd], (:x,))
+                    cut = A -> ndims(A) == NE && size(A, NE) % nd == 0
+                    spec = A -> (ntuple(_ -> nothing, ndims(A) - 1)..., :x)
+                end
                 put(A::AbstractArray{<:Number}) =
                     nd == 1 ? Reactant.to_rarray(A) :
                     Reactant.to_rarray(A; sharding = cut(A) ?
-                        Reactant.Sharding.NamedSharding(mesh, (ntuple(_ -> nothing, ndims(A) - 1)..., :x)) :
+                        Reactant.Sharding.NamedSharding(mesh, spec(A)) :
                         Reactant.Sharding.Replicated(mesh))
                 put(x::Union{Tuple, NamedTuple}) = map(put, x)
                 put(x) = x
@@ -3240,12 +3264,22 @@ function task_shard()
                 tc = @elapsed f = config(() -> @compile(sync = true, rhs_only!(dU, U, rp, RealT(0), cfg)))
                 f(dU, U, rp, RealT(0), cfg)
                 t = mintime(() -> f(dU, U, rp, RealT(0), cfg))
-                r = Array(dU[1])
-                ref === nothing && (ref = r)
-                d = maximum(abs, r .- ref) / maximum(abs, ref)
+                if DIST
+                    if ref !== nothing
+                        d = Float64(Reactant.to_number(@jit(reldiff(dU[1], put(ref)))))
+                    elseif refdev === nothing
+                        refdev = @jit(copy(dU[1])); d = 0.0
+                    else
+                        d = Float64(Reactant.to_number(@jit(reldiff(dU[1], refdev))))
+                    end
+                else
+                    r = Array(dU[1])
+                    ref === nothing && (ref = r; mkpath("logs"); open(io -> Serialization.serialize(io, r), reffile, "w"))
+                    d = maximum(abs, r .- ref) / maximum(abs, ref)
+                end
                 @printf("shard %-14s %-4s %s  %d chip(s): rhs! %8.3f ms (compile %.1f s)  max|du1 - du1(%d chips)| %.1e\n",
-                        case, vol, optstr(), nd, t, tc, ndevs[1], d)
-                println(join(("CSV", "shard_p4est", case, m.E, vol, optstr(), nd, round(tc, digits = 2),
+                        case, vol, optstr() * (m2 ? "+mesh2d" : ""), nd, t, tc, ndevs[1], d)
+                println(join(("CSV", "shard_p4est", case, m.E, vol, optstr() * (m2 ? "+mesh2d" : ""), nd, round(tc, digits = 2),
                               round(t, digits = 4), d), ","))
               catch err
                 println("shard $case $vol $nd chip(s) FAIL ", first(first(split(sprint(showerror, err), '\n')), 300))
